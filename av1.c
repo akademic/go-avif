@@ -69,7 +69,12 @@ static int get_frame_stats(aom_codec_ctx_t *ctx,
     if (pkt->kind == AOM_CODEC_STATS_PKT) {
       const uint8_t *const pkt_buf = pkt->data.twopass_stats.buf;
       const size_t pkt_size = pkt->data.twopass_stats.sz;
-      stats->buf = realloc(stats->buf, stats->sz + pkt_size);
+      void *new_buf = realloc(stats->buf, stats->sz + pkt_size);
+      if (new_buf == NULL) {
+        return AVIF_ERROR_GENERAL;
+      }
+      stats->buf = new_buf;
+      
       memcpy((uint8_t *)stats->buf + stats->sz, pkt_buf, pkt_size);
       stats->sz += pkt_size;
     }
@@ -91,7 +96,11 @@ static int encode_frame(aom_codec_ctx_t *ctx,
     if (pkt->kind == AOM_CODEC_CX_FRAME_PKT) {
       const uint8_t *const pkt_buf = pkt->data.frame.buf;
       const size_t pkt_size = pkt->data.frame.sz;
-      obu->buf = realloc(obu->buf, obu->sz + pkt_size);
+      void *new_buf = realloc(obu->buf, obu->sz + pkt_size);
+      if (new_buf == NULL) {
+        return AVIF_ERROR_GENERAL;
+      }
+      obu->buf = new_buf;
       memcpy((uint8_t *)obu->buf + obu->sz, pkt_buf, pkt_size);
       obu->sz += pkt_size;
     }
@@ -172,6 +181,8 @@ avif_error avif_encode_frame(const avif_config *cfg,
   avif_error res = AVIF_OK;
   aom_codec_ctx_t codec;
   aom_fixed_buf_t stats = { NULL, 0 };
+  int pass1_initialized = 0;
+  int pass2_initialized = 0;
   aom_codec_iface_t *iface = aom_codec_av1_cx();
   aom_codec_enc_cfg_t aom_cfg;
   if (aom_codec_enc_config_default(iface, &aom_cfg, 0)) {
@@ -188,28 +199,42 @@ avif_error avif_encode_frame(const avif_config *cfg,
 
   // Pass 1.
   aom_cfg.g_pass = AOM_RC_FIRST_PASS;
-  if ((res = init_codec(iface, &codec, &aom_cfg, cfg)))
+  if ((res = init_codec(iface, &codec, &aom_cfg, cfg))) {
     goto fail;
-  if ((res = do_pass1(&codec, &aom_frame, &stats)))
+  }
+  pass1_initialized = 1;
+  if ((res = do_pass1(&codec, &aom_frame, &stats))) {
     goto fail;
+  }
   if (aom_codec_destroy(&codec)) {
     res = AVIF_ERROR_CODEC_DESTROY;
     goto fail;
   }
+  pass1_initialized = 0;
 
   // Pass 2.
   aom_cfg.g_pass = AOM_RC_LAST_PASS;
   aom_cfg.rc_twopass_stats_in = stats;
-  if ((res = init_codec(iface, &codec, &aom_cfg, cfg)))
+  if ((res = init_codec(iface, &codec, &aom_cfg, cfg))) {
     goto fail;
-  if ((res = do_pass2(&codec, &aom_frame, obu)))
+  }
+  if ((res = do_pass2(&codec, &aom_frame, obu))) {
     goto fail;
+  }
+  pass2_initialized = 1;
   if (aom_codec_destroy(&codec)) {
     res = AVIF_ERROR_CODEC_DESTROY;
     goto fail;
   }
+  pass2_initialized = 0;
 
 fail:
-  free(stats.buf);
+  if (pass1_initialized || pass2_initialized) {
+    aom_codec_destroy(&codec);
+  }
+  if (stats.buf) {
+    free(stats.buf);
+    stats.buf = NULL;
+  }
   return res;
 }
